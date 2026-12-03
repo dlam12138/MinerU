@@ -99,14 +99,15 @@ b/report.pdf
 
 ## 5. 执行模式
 
-`mineru-kit parse` 支持 local 和 remote 两类执行路径。
+`mineru-kit parse` 支持本地解析、V1 远程解析和云端 OCR。
 
 | 模式 | 说明 |
 |------|------|
 | local | 使用本地解析能力 |
 | remote | 调用 `mineru.net/api` 或指定 API |
+| 云端 OCR | 对输入 PDF 的所选页调用 `--ocr-provider` 指定的服务 |
 
-remote 模式必须由用户显式选择，不得静默上传文档。
+远程解析和云端 OCR 均由用户显式选择。
 
 本地模式也保持无状态：即使同一文件已经被 `mineru` 或 doclib 解析过，`mineru-kit parse` 也不会查询或复用 doclib 缓存。
 
@@ -142,6 +143,10 @@ remote 模式通过以下参数进入：
    - 服务不提供该 tier，则报错
 5. `mineru-kit parse` 是低层工具特例，允许 remote 模式处理 OFD/EPUB/Office/HTML/MHTML/CSV/TSV 等非 PDF/image 输入；这类输入按批量归一规则使用 `flash` 语义。
 
+### 云端 OCR
+
+`--ocr-provider deepseek|qwen` 适用于本地 PDF，可配合 `--pages` 选择待识别页。DeepSeek 接收选页后的 PDF，Qwen 接收所选页的图像。`--ocr-mode` 可取 `auto` 或 `ocr`。`--remote` 和 `--remote-url` 与 `--ocr-provider` 互斥。连接配置见 [OCR 服务环境变量](../config.md#ocr-provider-environment)。
+
 ## 6. 参数分组
 
 | 分组 | 示例 |
@@ -149,6 +154,7 @@ remote 模式通过以下参数进入：
 | 文档参数 | pages、ocr-mode |
 | local 模式 | tier、disable-image-analysis |
 | remote 模式 | remote、remote-url、api-key |
+| 云端 OCR | ocr-provider |
 | 输出控制 | format、output |
 
 local 模式的 `ocr-mode`、`disable-image-analysis` 与 `mineru-kit api-server` 一致；`mineru-kit parse --tier` 选择单次解析档位，`api-server --tier` 则选择最高开放档位并包含较低档位，或通过 auto 推荐。`--language` OCR 语言参数已从全部命令移除，传入会报错。

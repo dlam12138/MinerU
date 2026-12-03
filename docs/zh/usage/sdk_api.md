@@ -31,6 +31,19 @@ print(result.markdown())
 
 完整参数、默认值和 `MinerUParser` 实例用法见[本地 SDK 参数参考](../../next/sdk/parser.md)。
 
+### 云端 OCR {#cloud-ocr}
+
+对本地 PDF 调用 `parse()` 或 `parse_async()` 时，可指定 `ocr_provider="deepseek"` 或 `ocr_provider="qwen"`。调用前设置相应的 API Key。两家服务的凭据和上传内容见 [CLI 的 OCR 说明](cli_tools.md#cloud-ocr)。
+
+```python
+from mineru.parser import parse
+
+result = parse("document.pdf", ocr_provider="qwen", page_range="2,r1")
+print(result.markdown())
+```
+
+`page_range` 从 1 开始计数，`result.middle_json.pages` 为每个所选页面保留该页在原 PDF 中从 0 开始的 `page_idx`。
+
 ## 连接自部署 V1 API
 
 先在服务环境启动：

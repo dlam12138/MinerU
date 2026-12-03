@@ -13,6 +13,17 @@
 
 ## 待办
 
+### DeepSeek 与 Qwen OCR 接入
+
+首个里程碑覆盖本地 PDF。通过 `mineru-kit parse --ocr-provider` 和 Python `parse()`、`parse_async()` 显式选用 OCR 服务，保留选页后的原始页码并生成 Markdown。
+
+- [x] 接通 CLI 与 SDK 的提供方选择，验证参数冲突，在请求前确认实际待上传页与选页范围一致。
+- [x] 接入两家的专用 OCR，将识别文本和可用定位转换成共享结果。缺少定位时保存整页转写。[DeepSeek OCR 协议](https://api-docs.deepseek.com/guides/ocr/) · [Qwen OCR 协议](https://help.aliyun.com/zh/model-studio/qwen-vl-ocr)
+- [x] 同步双语 CLI 和 SDK 文档。阻断真实 HTTP 后，独立复跑的 342 项回归全部通过，其中 39 项覆盖 OCR 协议、选页、空白页、错误与异步取消。独立审查已确认 DeepSeek 的正文保留修复。
+- [x] 本机 WebUI 支持选择 OCR 服务和输入掩码 API Key。Edge 使用两家服务的模拟响应验证了选页、转换、预览和 Markdown ZIP 下载，Windows 双击脚本已通过启动检查。独立离线回归通过 431 项，另有 1 项 Windows 长路径失败可在原版本复现。
+- [x] Windows 本机 WebUI 可按服务保存、替换或清除 API Key。Edge 验证了保存、刷新后留空转换以及清除后重新填写。随机测试凭据在独立进程间完成读取、替换和清除。独立回归通过 322 项，补充 WebUI 回归排除了已知 Windows 长路径用例。
+- [ ] 用具备对应模型权限的账号和同一份可外发的短 PDF 联调。核对两家服务的实际响应、选页、原始页码和 Markdown 的文字完整性。
+
 | ID | 范围与下一步 | 状态／验收入口 |
 |---|---|---|
 | D-01 | 嵌入式宿主的自定义公式分隔符：核对初次 FTS 写入与重建索引是否使用同一宿主配置 | 待复核；源自结构优化记录的非阻断后续项；比较真实 DB 中两条路径的文本 |

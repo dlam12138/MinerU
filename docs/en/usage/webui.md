@@ -2,6 +2,8 @@
 
 Open the [online demo](https://huggingface.co/spaces/opendatalab/MinerU), or install MinerU and start the local interface from a terminal.
 
+On Windows, after setting up the project's `.venv`, double-click `open-webui.cmd` in the project directory to start the WebUI and open a browser.
+
 ```bash
 mineru-kit webui
 ```
@@ -14,6 +16,14 @@ Open the address printed in the terminal. By default the WebUI starts a local Ro
 2. For a PDF or image, choose one of the service's available tiers. Native office documents, web pages, and other native formats use Flash and are parsed in full.
 3. To parse consecutive PDF pages, drag the two ends of the page range. Page numbers start at 1 and include both endpoints. All pages are selected initially, up to any `--max-pages` limit set by the deployment. Turning a preview page only changes what you see.
 4. Click **Convert**. MinerU automatically decides whether a PDF needs OCR. To ignore the text layer and recognize the pages again, turn on **Force OCR** before conversion.
+
+## Use DeepSeek or Qwen OCR {#cloud-ocr}
+
+In the locally hosted WebUI, upload a PDF and choose **DeepSeek OCR** or **Qwen OCR**. Enter or use a saved **API Key**, select the pages, and click **Convert**. Review the result in the **Markdown** tab or export it from the **Download** menu.
+
+On Windows, enter a key and click **Save API Key**. Windows Credential Manager stores a separate key for each provider under your Windows account. After changing files, refreshing the page, or restarting the app, select the provider and leave **API Key** blank to reuse the saved key. A key you enter takes precedence for the current conversion. Save again to replace a key or click **Clear saved key** to remove the selected provider's saved key.
+
+Conversion sends only the selected pages. DeepSeek receives a PDF of those pages. Qwen sends each page image directly in the request to the Beijing DashScope endpoint. This flow requires no OSS setup. [Image inputs for Qwen OCR](https://help.aliyun.com/en/model-studio/qwen-vl-ocr)
 
 ## Check the result against the source {#source-tracing}
 

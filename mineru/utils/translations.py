@@ -446,6 +446,11 @@ ZH_MESSAGES: dict[str, str] = {
     "Use a custom remote parse service URL": "使用自定义远程解析服务 URL",
     "API key for remote parse service": "远程解析服务的 API key",
     "OCR mode: auto, txt, ocr": "OCR 模式: auto、txt、ocr",
+    "External OCR provider for local PDFs: deepseek, qwen": "本地 PDF 的外部 OCR 服务: deepseek、qwen",
+    "--ocr-provider cannot be combined with --remote or --remote-url.": (
+        "--ocr-provider 不能与 --remote 或 --remote-url 同时使用。"
+    ),
+    "--ocr-provider cannot be combined with --ocr-mode txt.": "--ocr-provider 不能与 --ocr-mode txt 同时使用。",
     "Disable image analysis": "禁用图像分析",
     "At least one input path is required.": "至少需要一个输入路径。",
     "When input is multiple files or directories, --output must be a directory path.": (

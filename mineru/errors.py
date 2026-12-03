@@ -62,6 +62,8 @@ _ERROR_TYPE_MAP: dict[str, ErrorType] = {
     "scan_not_found": "invalid_request_error",
     "stat_failed": "invalid_request_error",
     "remote_unsupported_for_file_type": "invalid_request_error",
+    "ocr_provider_not_configured": "invalid_request_error",
+    "ocr_page_range_unsafe": "invalid_request_error",
     "tier_mismatch": "invalid_request_error",
     "tier_unsupported_for_file_type": "invalid_request_error",
     "tier_unsupported_for_remote": "invalid_request_error",
@@ -88,6 +90,7 @@ _ERROR_TYPE_MAP: dict[str, ErrorType] = {
     "model_preload_files_missing": "engine_error",
     "model_preload_device_unavailable": "engine_error",
     "model_preload_failed": "engine_error",
+    "ocr_response_invalid": "engine_error",
     # timeout_error
     "parse_wait_timeout": "timeout_error",
     # internal_error
@@ -108,6 +111,7 @@ _ERROR_TYPE_MAP: dict[str, ErrorType] = {
     "remote_timeout": "api_error",
     "remote_unreachable": "api_error",
     "parse_server_unavailable": "api_error",
+    "ocr_request_failed": "api_error",
 }
 
 _ERROR_STATUS_MAP: dict[ErrorType, int] = {

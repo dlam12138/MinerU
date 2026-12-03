@@ -31,6 +31,19 @@ Inside an existing event loop, use `await parse_async(...)`. An async interface 
 
 See the [local SDK parameter reference](../../next/sdk/parser.md) (in Chinese) for defaults and `MinerUParser` instance usage.
 
+### Cloud OCR {#cloud-ocr}
+
+Use `ocr_provider="deepseek"` or `ocr_provider="qwen"` with either `parse()` or `parse_async()` on a local PDF. Set the provider's API key before calling the SDK. The [CLI OCR guide](cli_tools.md#cloud-ocr) lists the credentials and data sent to each provider.
+
+```python
+from mineru.parser import parse
+
+result = parse("document.pdf", ocr_provider="qwen", page_range="2,r1")
+print(result.markdown())
+```
+
+`page_range` uses one-based input page numbers, and `result.middle_json.pages` stores the original zero-based `page_idx` for each selected page.
+
 ## Connect to a self-hosted V1 API
 
 Start the service in its inference environment:

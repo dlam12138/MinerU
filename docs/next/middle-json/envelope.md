@@ -37,6 +37,8 @@ Python 使用 `document.metadata.file_suffix` 和 `document.metadata.producer`�
 仅接受 `txt/ocr`，不存请求值或 `auto`，不重复存 `effort/mineru_version`。
 MinerU 校验已存在的自身扩展；DocVortex 不依赖产品枚举，完整保留其他应用扩展。
 
+显式选用云端 OCR 时，`extensions.mineru_ocr.provider` 记录提供方（`deepseek` 或 `qwen`）。每个有文本的页面保存一个转写块。`extensions.mineru_ocr.page_level_bbox_pages` 列出只能定位到整页的原始零基页号，这些块的 `bbox` 是该页范围 `[0, 0, 1, 1]`。
+
 ## 序列化和素材
 
 DocumentResult 与 ParseResult 继续存在。MinerU 的 PDF ParseResult 序列化仍省略

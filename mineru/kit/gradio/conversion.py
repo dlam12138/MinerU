@@ -28,6 +28,7 @@ class ConversionInput:
     force_ocr: bool = False
     session_id: str = ""
     source_id: str = ""
+    ocr_provider: str = ""
 
 
 @dataclass(frozen=True)

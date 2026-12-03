@@ -18,7 +18,7 @@
 
 `ModelJson` 保存 raw pages 和 page_index_map；`MiddleJson` 保存有序 PageInfo。
 PageInfo 只包含 page_idx 与 blocks。自然语言 InlineSpan 不携带字体或几何信息。
-MinerU 产品扩展严格限定为 `extensions["mineru"]` 下的 tier 与 parse_mode；生产者版本在 metadata.producer.version。
+`extensions["mineru"]` 严格限于实际 tier 与 parse_mode。生产者版本在 `metadata.producer.version`。云端 OCR 使用单独的结果扩展，见 [外层协议](envelope.md)。
 
 通用 ParseResult 和 HTTP/ZIP 客户端严格读取当前协议。只有 Doclib 持久化缓存经
 `read_cached_middle_json(path)` 转换受支持的历史结果；不能把缓存兼容扩大成 SDK/API 承诺。

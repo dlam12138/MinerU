@@ -12,6 +12,7 @@
 | `mineru/tasks/` | `contracts.py` 共享协议、`service.py` 任务编排、`execution.py` 执行、`http.py` 路由 |
 | `mineru/parser/task_backend.py`、`task_outputs.py` | 本地解析与 Tasks 的适配、多格式结果打包 |
 | `mineru/backend/` | `analyze.py` 统一分析门面；PDF OCR/VLM/Hybrid；原生格式通过 DocVortex 公开接口；后处理追加可选 LLM 增强 |
+| `mineru/backend/ocr/` | 本地 PDF 显式选用的 DeepSeek 和 Qwen OCR 服务，负责请求与识别响应到共享文档协议的转换 |
 | `mineru/model/` | layout/OCR/公式/表格/VLM 推理；`runtime/` 管理设备、ONNX 选型和模型生命周期；registry/download 管理模型资产 |
 | `mineru/integrations/docvortex.py`、`mineru/types.py` | 宿主产品元数据校验和共享文档类型重导出；原生解析、PDF 访问及共享 schema 的实现属于 DocVortex |
 | `mineru/render/` | 九种输出门面；Content List V1/V2 属于 MinerU，其他七种渲染与通用导出能力复用 DocVortex |
@@ -21,7 +22,7 @@
 | `mineru/doclib/background/` | ingest、parse、scan/watch、设备监测、服务健康检查、compaction 与 telemetry flush |
 | `mineru/kit/router/` | 多 worker 调度、认证、源缓存、结果路由及租约 |
 | `mineru/kit/file_parse/` | Tasks 同步包装、SQLite 恢复记录和附件传输 |
-| `mineru/kit/gradio/` | UI 构建、转换编排、document_io、素材与预览；由配置的 API 提供解析能力 |
+| `mineru/kit/gradio/` | UI 构建、转换编排、document_io、素材与预览，默认通过配置的 V1 服务解析。本机 Windows 的 OCR 密钥由 `windows_credentials.py` 接入系统凭据管理器 |
 | `mineru/config.py`、`errors.py` | 惰性配置加载、来源信息与内部 CLI/Doclib 错误分类 |
 
 ## 本地文档库调用链
@@ -44,7 +45,10 @@ mineru-kit parse / Python parse → MinerUParser → doc_analyze
   → backend.analysis → DocVortex 原生能力或 MinerU OCR/VLM/Hybrid
   → DocVortex 确定性后处理 → MinerU 可选 LLM 增强 → ParseResult
 
-HTTP / WebUI → Tasks → 执行后端 → 同一解析门面
+CLI / Python SDK / 本机 WebUI 显式选择 OCR 服务 → MinerUParser 核对所选页 → backend.ocr
+  → 识别结果转换 → DocVortex 确定性后处理 → ParseResult
+
+HTTP / WebUI 的 MinerU 模式 → Tasks → 执行后端 → 同一解析门面
   → task_outputs 多格式打包 → Files 下载
 ```
 

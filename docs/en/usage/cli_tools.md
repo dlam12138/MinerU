@@ -68,7 +68,27 @@ mineru-kit parse report.pdf -o report.md --tier standard
 mineru-kit parse ./documents -o ./output --format zip
 ```
 
-`mineru-kit parse` does not use the document-library database or cache. It supports local parsing and explicit V1 remote parsing; see `mineru-kit parse --help` for tier, page-range, and output options.
+`mineru-kit parse` is stateless. See `mineru-kit parse --help` for local parsing, V1 remote parsing, cloud OCR, page selection, and output options.
+
+### Cloud OCR for local PDFs {#cloud-ocr}
+
+Set the selected provider's API key in the process environment, then pass `--ocr-provider` explicitly.
+
+```bash
+mineru-kit parse report.pdf --ocr-provider deepseek --pages '1-2' -o report-deepseek.md
+mineru-kit parse report.pdf --ocr-provider qwen --pages '1-2' -o report-qwen.md
+```
+
+| Provider | Credential | Data sent |
+|---|---|---|
+| `deepseek` | `DEEPSEEK_API_KEY` | A PDF containing the requested pages |
+| `qwen` | `DASHSCOPE_API_KEY` | One rendered image per requested page, sent to `qwen3.5-ocr` |
+
+Qwen defaults to the Beijing DashScope endpoint. To use another region or a workspace-specific domain, set `DASHSCOPE_BASE_URL` to the matching native API root ending in `/api/v1`. [DashScope endpoint reference](https://help.aliyun.com/zh/model-studio/base-url)
+
+Only use these options with PDFs you may send to the selected provider. `--pages` uses the PDF page selection syntax below and defaults to all pages. Cloud OCR exports text in page order. Use `--format middle_json` to access the original zero-based page indices. The local MinerU pipeline provides separate features for tables, formulas, and figures.
+
+`--ocr-provider` can be used with `--ocr-mode auto` or `ocr`. `--remote` and `--remote-url` select V1 services and are mutually exclusive with provider selection. To use cloud OCR from code, see the [local Python SDK](sdk_api.md#cloud-ocr).
 
 ### V1 API server
 

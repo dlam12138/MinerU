@@ -1,5 +1,12 @@
 # MinerU 项目编码规范
 
+## 任务入口
+
+- 开始修改前，从 [开发文档索引](docs/next/README.md) 找到对应的架构、工作流和契约。
+- 解析与模型接入先读 [模块地图](docs/next/code-map.md)、[配置](docs/next/config.md) 和 [Middle JSON 契约](docs/next/middle-json/README.md)，再沿调用链检查实现和消费者。
+- 进行中的计划维护在 [当前待办](docs/next/backlog.md)。用户文档随实现更新，编辑规则见 [文档维护](docs/README.md)。
+- 选取 [测试说明](tests/README.md) 中与改动对应的验证入口，交接时记录实际执行的检查、结果及待验证项。
+
 ## 开发环境
 
 使用 **uv** 管理 Python 虚拟环境和依赖。

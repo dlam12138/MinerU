@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import html
+import ipaddress
 import json
 import os
+import sys
 import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from pathlib import Path
-from typing import Any, Literal
-from urllib.parse import quote
+from typing import Any, Literal, cast
+from urllib.parse import quote, urlsplit
+
+from loguru import logger
 
 from ...filetypes import (
     FLASH_ONLY_PARSE_EXTENSIONS,
@@ -22,7 +26,7 @@ from ...filetypes import (
     PARSEABLE_EXTENSIONS,
     PDF_EXTENSIONS,
 )
-from ...types import TIERS, ServerStartupTier, Tier, select_default_task_tier
+from ...types import OCR_PROVIDERS, TIERS, OcrProvider, ServerStartupTier, Tier, select_default_task_tier
 from ...utils.logger import configure_global_log_level
 from ...utils.stdio import configure_standard_streams
 from .artifacts import RunArtifacts, render_download
@@ -34,15 +38,17 @@ from .client import (
     V1ServerCapabilities,
 )
 from .conversion import ConversionInput, SessionConversions, await_task_completion
-from .conversion_service import ConversionService, ParseClient
+from .conversion_service import CloudOcrParseClient, ConversionService, ParseClient
 from .conversion_ui import build_conversion_receipt, conversion_updates, download_updates
 from .document_io import GradioDocumentIO, LocalGradioDocumentIO
 from .epub_preview import register_epub_preview_resources
+from .local_ocr import LocalOcrParseClient
 from .i18n import MESSAGES, localized_text, preview_placeholder, translations
 from .lifecycle import with_setup_loop
 from .page_range import validate_max_pages
 from .pdf_preview import pdf_preview_js, register_pdf_preview_resources
 from .source_preview import prepare_source_preview
+from .windows_credentials import CredentialStore, WindowsCredentialStore
 from .status import (
     DEFAULT_STATUS as _DEFAULT_STATUS,
 )
@@ -365,6 +371,8 @@ def build_gradio_app(
     max_pages: int | None = None,
     document_io: GradioDocumentIO | None = None,
     runtime_device_loader: Callable[[], Awaitable[Literal["cpu", "gpu"] | None]] | None = None,
+    cloud_client: CloudOcrParseClient | None = None,
+    credential_store: CredentialStore | None = None,
 ) -> Any:
     """构建不启动监听端口的 Gradio Blocks 应用，便于单元测试和外部托管。"""
     import gradio as gr
@@ -410,6 +418,7 @@ def build_gradio_app(
     app_js = app_js.replace("__MINERU_PDF_PREVIEW__", _resource_text("gradio_pdf_preview.js"))
     # 等待限制放在生成器内部，使其他会话也能立即显示本地排队状态。
     conversions = SessionConversions()
+    ocr_key_info_key = "ocr_api_key_info_saved" if credential_store is not None else "ocr_api_key_info"
     conversion_service = ConversionService(
         client,
         tier_choices=tier_choices,
@@ -417,6 +426,8 @@ def build_gradio_app(
         max_pages=max_pages,
         slot=conversions.slot,
         document_io=document_io,
+        cloud_client=cloud_client,
+        credential_store=credential_store,
     )
 
     with gr.Blocks() as demo:
@@ -486,6 +497,40 @@ def build_gradio_app(
                     interactive=True,
                     elem_classes=["mineru-force-ocr"],
                 )
+                # 云方控件仅在托管回环的本地 WebUI 出现；密钥只由私有事件读取。
+                ocr_provider = gr.Radio(
+                    choices=[("MinerU", "mineru"), ("DeepSeek OCR", "deepseek"), ("Qwen OCR", "qwen")],
+                    value="mineru",
+                    label=i18n("mineru.ocr_provider"),
+                    visible=False,
+                    interactive=True,
+                    elem_classes=["mineru-ocr-provider"],
+                )
+                ocr_api_key = gr.Textbox(
+                    value="",
+                    type="password",
+                    label=i18n("mineru.ocr_api_key"),
+                    info=i18n(f"mineru.{ocr_key_info_key}"),
+                    visible=False,
+                    interactive=True,
+                    elem_classes=["mineru-ocr-api-key"],
+                )
+                # 非秘密绑定：记录当前掩码值是为哪个服务输入的，避免切换服务时沿用旧值。
+                ocr_key_provider = gr.Textbox(value="", visible=False, elem_classes=["mineru-ocr-key-provider"])
+                ocr_key_status = gr.HTML(value="", visible=False, elem_classes=["mineru-ocr-key-status"])
+                with gr.Row(visible=False, elem_classes=["mineru-ocr-key-actions"]) as ocr_key_actions:
+                    save_ocr_key = gr.Button(
+                        i18n("mineru.ocr_save_key"),
+                        size="sm",
+                        min_width=0,
+                        elem_classes=["mineru-ocr-save-key"],
+                    )
+                    clear_saved_ocr_key = gr.Button(
+                        i18n("mineru.ocr_clear_saved_key"),
+                        size="sm",
+                        min_width=0,
+                        elem_classes=["mineru-ocr-clear-saved-key"],
+                    )
                 page_range = gr.Textbox(
                     value="",
                     label=i18n("mineru.page_range"),
@@ -655,6 +700,10 @@ def build_gradio_app(
                 input_file,
                 page_range,
                 force_ocr,
+                ocr_provider,
+                ocr_api_key,
+                ocr_key_provider,
+                ocr_key_status,
                 html_output,
                 json_output,
                 pdf_preview,
@@ -910,6 +959,234 @@ def build_gradio_app(
             **private_event_kwargs,
         )
 
+        def update_ocr_provider_control(file_path: str | None) -> Any:
+            """云方仅随原始 PDF 出现；非 PDF 或清除文件时自动回到 MinerU。"""
+            if cloud_client is None or _file_suffix(file_path) not in PDF_EXTENSIONS:
+                return gr.update(value="mineru", visible=False)
+            return gr.update(visible=True)
+
+        input_file.change(
+            fn=update_ocr_provider_control,
+            inputs=input_file,
+            outputs=ocr_provider,
+            trigger_mode="always_last",
+            **private_event_kwargs,
+        )
+
+        def _rendered_ocr_key_provider(file_path: str | None, provider: str) -> str:
+            """返回当前实际渲染密钥框时所属的服务；隐藏时标记为空。"""
+            normalized = (provider or "").strip().lower()
+            if cloud_client is None or _file_suffix(file_path) not in PDF_EXTENSIONS:
+                return ""
+            return normalized if normalized in OCR_PROVIDERS else ""
+
+        def reset_ocr_api_key(file_path: str | None, provider: str) -> tuple[Any, Any]:
+            """更换文件时原子清空密钥并标记当前渲染服务，非 PDF 时标记为空。"""
+            marker = _rendered_ocr_key_provider(file_path, provider)
+            return gr.update(value="", visible=bool(marker)), gr.update(value=marker)
+
+        input_file.change(
+            fn=reset_ocr_api_key,
+            inputs=[input_file, ocr_provider],
+            outputs=[ocr_api_key, ocr_key_provider],
+            trigger_mode="always_last",
+            **private_event_kwargs,
+        )
+
+        def update_ocr_api_key_visibility(provider: str) -> tuple[Any, Any]:
+            """只在选择云方时显示密钥；切换服务时原子清空输入并标记新服务。"""
+            marker = (provider or "").strip().lower() if cloud_client is not None else ""
+            if marker not in OCR_PROVIDERS:
+                marker = ""
+            return gr.update(value="", visible=bool(marker)), gr.update(value=marker)
+
+        ocr_provider.change(
+            fn=update_ocr_api_key_visibility,
+            inputs=ocr_provider,
+            outputs=[ocr_api_key, ocr_key_provider],
+            trigger_mode="always_last",
+            **private_event_kwargs,
+        )
+
+        def reset_ocr_cloud_controls() -> tuple[Any, Any, Any]:
+            """清除文件后同时恢复 MinerU 并隐藏、清空请求级密钥及其服务绑定。"""
+            return (
+                gr.update(value="mineru", visible=False),
+                gr.update(value="", visible=False),
+                gr.update(value=""),
+            )
+
+        clear_button.click(
+            fn=reset_ocr_cloud_controls,
+            inputs=[],
+            outputs=[ocr_provider, ocr_api_key, ocr_key_provider],
+            **private_event_kwargs,
+        )
+
+        def _ocr_credential_provider(file_path: str | None, provider: str) -> OcrProvider | None:
+            """只有托管云方、原始 PDF 和可用存储同时成立才允许管理已保存密钥。"""
+            if cloud_client is None or credential_store is None:
+                return None
+            if _file_suffix(file_path) not in PDF_EXTENSIONS:
+                return None
+            normalized = (provider or "").strip().lower()
+            if normalized not in OCR_PROVIDERS:
+                return None
+            return cast(OcrProvider, normalized)
+
+        def _ocr_key_status_update(key: str, *, visible: bool) -> Any:
+            """生成双语状态文本；其中只包含固定提示，不包含任何密钥。"""
+            return gr.update(value=localized_text(key), visible=visible)
+
+        def refresh_ocr_saved_key_state(
+            file_path: str | None,
+            provider: str,
+            request: object | None = None,
+        ) -> tuple[Any, Any]:
+            """读取当前服务的保存状态；非本机请求在读取系统凭据前直接拒绝。"""
+            selected = _ocr_credential_provider(file_path, provider)
+            if selected is None or credential_store is None or not _is_local_credential_request(request):
+                return gr.update(value="", visible=False), gr.update(visible=False)
+            try:
+                saved = credential_store.load(selected)
+            except Exception as exc:
+                # 凭据管理器错误只记录稳定类型，避免系统错误文本或密钥进入日志。
+                logger.warning(
+                    "WebUI saved OCR key status failed provider={} error_type={}",
+                    selected,
+                    type(exc).__name__,
+                )
+                return _ocr_key_status_update("ocr_key_read_failed", visible=True), gr.update(visible=True)
+            if saved is not None and saved.strip():
+                return _ocr_key_status_update("ocr_key_saved", visible=True), gr.update(visible=True)
+            return gr.update(value="", visible=False), gr.update(visible=True)
+
+        def save_ocr_api_key(
+            file_path: str | None,
+            provider: str,
+            api_key: str,
+            key_provider: str,
+            request: object | None = None,
+        ) -> tuple[Any, Any, Any, Any]:
+            """显式保存掩码字段中的密钥；成功后才清空输入且绝不回填。"""
+            selected = _ocr_credential_provider(file_path, provider)
+            if selected is None or credential_store is None:
+                return (
+                    gr.skip(),
+                    gr.skip(),
+                    _ocr_key_status_update("ocr_key_unavailable", visible=True),
+                    gr.update(visible=False),
+                )
+            if not _is_local_credential_request(request):
+                return (
+                    gr.skip(),
+                    gr.skip(),
+                    _ocr_key_status_update("ocr_key_local_only", visible=True),
+                    gr.update(visible=False),
+                )
+            secret = (api_key or "").strip()
+            if not secret:
+                return (
+                    gr.skip(),
+                    gr.skip(),
+                    _ocr_key_status_update("ocr_key_save_empty", visible=True),
+                    gr.update(visible=True),
+                )
+            if (key_provider or "").strip().lower() != selected:
+                # 切换服务后，旧服务遗留的掩码值不得写入新服务目标。
+                return (
+                    gr.update(value=""),
+                    gr.update(value=selected),
+                    _ocr_key_status_update("ocr_key_provider_changed", visible=True),
+                    gr.update(visible=True),
+                )
+            try:
+                credential_store.save(selected, secret)
+            except Exception as exc:
+                logger.warning(
+                    "WebUI saved OCR key write failed provider={} error_type={}",
+                    selected,
+                    type(exc).__name__,
+                )
+                return (
+                    gr.skip(),
+                    gr.skip(),
+                    _ocr_key_status_update("ocr_key_save_failed", visible=True),
+                    gr.update(visible=True),
+                )
+            return (
+                gr.update(value=""),
+                gr.update(value=selected),
+                _ocr_key_status_update("ocr_key_saved", visible=True),
+                gr.update(visible=True),
+            )
+
+        def clear_saved_ocr_api_key(
+            file_path: str | None,
+            provider: str,
+            request: object | None = None,
+        ) -> tuple[Any, Any]:
+            """显式删除当前服务保存的密钥；临时输入保持不变。"""
+            selected = _ocr_credential_provider(file_path, provider)
+            if selected is None or credential_store is None:
+                return _ocr_key_status_update("ocr_key_unavailable", visible=True), gr.update(visible=False)
+            if not _is_local_credential_request(request):
+                return _ocr_key_status_update("ocr_key_local_only", visible=True), gr.update(visible=False)
+            try:
+                credential_store.delete(selected)
+            except Exception as exc:
+                logger.warning(
+                    "WebUI saved OCR key delete failed provider={} error_type={}",
+                    selected,
+                    type(exc).__name__,
+                )
+                return _ocr_key_status_update("ocr_key_clear_failed", visible=True), gr.update(visible=True)
+            return gr.update(value="", visible=False), gr.update(visible=True)
+
+        def reset_ocr_saved_key_state() -> tuple[Any, Any]:
+            """清除上传只清临时密钥，不删除任何服务已保存的密钥。"""
+            return gr.update(value="", visible=False), gr.update(visible=False)
+
+        for callback in (refresh_ocr_saved_key_state, save_ocr_api_key, clear_saved_ocr_api_key):
+            callback.__annotations__["request"] = gr.Request
+        saved_key_outputs = [ocr_key_status, ocr_key_actions]
+        input_file.change(
+            fn=refresh_ocr_saved_key_state,
+            inputs=[input_file, ocr_provider],
+            outputs=saved_key_outputs,
+            trigger_mode="always_last",
+            show_progress="hidden",
+            **private_event_kwargs,
+        )
+        ocr_provider.change(
+            fn=refresh_ocr_saved_key_state,
+            inputs=[input_file, ocr_provider],
+            outputs=saved_key_outputs,
+            trigger_mode="always_last",
+            show_progress="hidden",
+            **private_event_kwargs,
+        )
+        save_ocr_key.click(
+            fn=save_ocr_api_key,
+            inputs=[input_file, ocr_provider, ocr_api_key, ocr_key_provider],
+            outputs=[ocr_api_key, ocr_key_provider, *saved_key_outputs],
+            show_progress="hidden",
+            **private_event_kwargs,
+        )
+        clear_saved_ocr_key.click(
+            fn=clear_saved_ocr_api_key,
+            inputs=[input_file, ocr_provider],
+            outputs=saved_key_outputs,
+            show_progress="hidden",
+            **private_event_kwargs,
+        )
+        clear_button.click(
+            fn=reset_ocr_saved_key_state,
+            inputs=[],
+            outputs=saved_key_outputs,
+            **private_event_kwargs,
+        )
+
         async def cancel_session_conversion(request: object | None = None) -> None:
             """取消会话任务，并等待同步输出退出后回收后台工作。"""
             task = conversions.cancel(getattr(request, "session_hash", "") or "")
@@ -1102,15 +1379,19 @@ def build_gradio_app(
             preview_identities.pop(getattr(request, "session_hash", "") or "", None)
             conversions.revisions.pop(getattr(request, "session_hash", "") or "", None)
 
-        async def convert_ui(
+        async def execute_ui_conversion(
             file_path: str | None,
             tier_position: int | float,
             raw_page_range: str,
             force_ocr: bool,
             ticket: str,
-            request: object | None = None,
+            *,
+            ocr_provider: str,
+            ocr_api_key: str,
+            ocr_key_provider: str,
+            request: object | None,
         ) -> str:
-            """用完整回执传递浏览器结果，使迟到响应无法直接覆盖可见组件。"""
+            """用完整回执传递浏览器结果，密钥只存在于本次私有请求调用栈。"""
             try:
                 identity = json.loads(ticket)
                 run_id = uuid.UUID(identity["run_id"]).hex
@@ -1126,8 +1407,19 @@ def build_gradio_app(
             public_base_url = _gradio_public_base_url(request)
             outcome = await conversion_service.execute(
                 run,
-                ConversionInput(file_path, tier_position, raw_page_range, force_ocr, session, identity.get("source_id", "")),
+                ConversionInput(
+                    file_path,
+                    tier_position,
+                    raw_page_range,
+                    force_ocr,
+                    session,
+                    identity.get("source_id", ""),
+                    ocr_provider,
+                ),
                 public_base_url=public_base_url,
+                ocr_api_key=ocr_api_key,
+                ocr_key_provider=ocr_key_provider,
+                allow_saved_key=_is_local_credential_request(request),
             )
             if conversions.current(session, run_id) is not run:
                 return ""
@@ -1140,6 +1432,67 @@ def build_gradio_app(
                 public_base_url=public_base_url,
                 download_formats=_DOWNLOAD_FORMATS,
             )
+
+        if cloud_client is not None:
+
+            async def convert_ui(
+                file_path: str | None,
+                tier_position: int | float,
+                raw_page_range: str,
+                force_ocr: bool,
+                ticket: str,
+                ocr_provider: str,
+                ocr_api_key: str,
+                ocr_key_provider: str,
+                request: object | None = None,
+            ) -> str:
+                """读取云方与掩码密钥字段，并交给请求级转换服务。"""
+                return await execute_ui_conversion(
+                    file_path,
+                    tier_position,
+                    raw_page_range,
+                    force_ocr,
+                    ticket,
+                    ocr_provider=ocr_provider,
+                    ocr_api_key=ocr_api_key,
+                    ocr_key_provider=ocr_key_provider,
+                    request=request,
+                )
+
+            ui_convert_inputs = [
+                input_file,
+                tier_control,
+                page_range,
+                force_ocr,
+                conversion_ticket,
+                ocr_provider,
+                ocr_api_key,
+                ocr_key_provider,
+            ]
+        else:
+
+            async def convert_ui(
+                file_path: str | None,
+                tier_position: int | float,
+                raw_page_range: str,
+                force_ocr: bool,
+                ticket: str,
+                request: object | None = None,
+            ) -> str:
+                """未启用云方时保持既有私有事件签名与本地解析路径。"""
+                return await execute_ui_conversion(
+                    file_path,
+                    tier_position,
+                    raw_page_range,
+                    force_ocr,
+                    ticket,
+                    ocr_provider="",
+                    ocr_api_key="",
+                    ocr_key_provider="",
+                    request=request,
+                )
+
+            ui_convert_inputs = [input_file, tier_control, page_range, force_ocr, conversion_ticket]
 
         for callback in (read_conversion_status, cancel_ui_conversion, unload_session, convert_ui):
             callback.__annotations__["request"] = gr.Request
@@ -1159,7 +1512,7 @@ def build_gradio_app(
         ui_convert_event = begin_conversion.then(
             fn=convert_ui,
             # 直接读取胶囊已提交值，避免快速点击转换时等待隐藏 API 数值的联动回写。
-            inputs=[input_file, tier_control, page_range, force_ocr, conversion_ticket],
+            inputs=ui_convert_inputs,
             outputs=conversion_receipt,
             queue=True,
             concurrency_limit=None,
@@ -1314,14 +1667,145 @@ def build_gradio_app(
     return demo
 
 
+def _is_loopback_host(server_name: str) -> bool:
+    """只有明确的回环地址才能接收浏览器提交的云端密钥。"""
+    host = server_name.strip().strip("[]").lower()
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _request_header(request: object | None, name: str) -> str:
+    """按大小写不敏感方式读取请求头，不解析任何转发来源头。"""
+    headers = getattr(request, "headers", None)
+    if headers is None:
+        return ""
+    try:
+        items = headers.items()
+    except AttributeError:
+        return ""
+    for key, value in items:
+        if str(key).lower() != name:
+            continue
+        if isinstance(value, (list, tuple)):
+            value = value[0] if value else ""
+        return str(value).strip()
+    return ""
+
+
+def _parse_authority(value: str) -> tuple[str, int | None] | None:
+    """解析 Host 头的直接主机与端口，拒绝用户信息、路径和非法端口。"""
+    if not value or "@" in value:
+        return None
+    try:
+        parsed = urlsplit(f"//{value}")
+    except ValueError:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
+        return None
+    hostname = parsed.hostname
+    if not hostname:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    return hostname.lower().rstrip("."), port
+
+
+def _parse_origin(value: str) -> tuple[str, int | None, str] | None:
+    """解析 Origin 头的直接主机、端口和协议，拒绝空来源和用户信息。"""
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return None
+    if parsed.scheme not in {"http", "https"}:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
+        return None
+    hostname = parsed.hostname
+    if not hostname:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    return hostname.lower().rstrip("."), port, parsed.scheme
+
+
+def _origin_port_matches(scheme: str, origin_port: int | None, host_port: int | None) -> bool:
+    """按协议默认端口比较来源与直接 Host，避免省略默认端口时误判。"""
+    default_port = 443 if scheme == "https" else 80
+    return (origin_port if origin_port is not None else default_port) == (
+        host_port if host_port is not None else default_port
+    )
+
+
+def _direct_request_scheme(request: object | None) -> str | None:
+    """读取浏览器直连请求的协议；不采信任何转发协议头。"""
+    try:
+        parsed = urlsplit(str(getattr(request, "url", "") or ""))
+    except (AttributeError, ValueError):
+        return None
+    scheme = parsed.scheme.lower()
+    return scheme if scheme in {"http", "https"} else None
+
+
+def _is_local_credential_request(request: object | None) -> bool:
+    """保存、清除和复用密钥前只信任回环 Host 及同源、同协议的 Origin。"""
+    authority = _parse_authority(_request_header(request, "host"))
+    if authority is None:
+        return False
+    host_name, host_port = authority
+    if not _is_loopback_host(host_name):
+        return False
+    origin_value = _request_header(request, "origin")
+    if not origin_value:
+        return True
+    origin = _parse_origin(origin_value)
+    if origin is None:
+        return False
+    origin_name, origin_port, scheme = origin
+    if origin_name != host_name or not _is_loopback_host(origin_name):
+        return False
+    if scheme != _direct_request_scheme(request):
+        return False
+    return _origin_port_matches(scheme, origin_port, host_port)
+
+
+def _windows_credentials_supported() -> bool:
+    """只有 Windows 解释器使用 Credential Manager，其它平台继续单次输入。"""
+    return sys.platform == "win32"
+
+
 @with_setup_loop
-def _launch_gradio_app(demo: Any, *, server_name: str, server_port: int | None, output_root: Path) -> None:
+def _launch_gradio_app(
+    demo: Any,
+    *,
+    server_name: str,
+    server_port: int | None,
+    output_root: Path,
+    open_browser: bool = False,
+    share: bool | None = None,
+) -> None:
     """在受管理的组装循环中启动服务，覆盖 launch 再次创建 Gradio App 的路径。"""
+    launch_kwargs = dict(demo._mineru_kit_launch_kwargs)
+    if open_browser:
+        launch_kwargs["inbrowser"] = True
+    if share is not None:
+        launch_kwargs["share"] = share
     demo.launch(
         server_name=server_name,
         server_port=server_port,
         allowed_paths=[str(output_root)],
-        **demo._mineru_kit_launch_kwargs,
+        **launch_kwargs,
     )
 
 
@@ -1340,6 +1824,7 @@ def launch_gradio(
     api_server_preload_models: bool,
     max_pages: int | None = None,
     task_timeout_seconds: float = DEFAULT_TASK_TIMEOUT_SECONDS,
+    open_browser: bool = False,
 ) -> None:
     """连接外部服务或托管一个本地服务，原生文档始终由同一服务解析。"""
     configure_standard_streams()
@@ -1369,6 +1854,11 @@ def launch_gradio(
             client.recovery_timeout_seconds = _startup_timeout_seconds() + 10
         asyncio.run(client.discover())
         routed_client = GradioArtifactClient(client)
+        # 外部 --api-url 与非回环监听不提供浏览器密钥入口；托管回环才启用本地 SDK 云方。
+        cloud_client = LocalOcrParseClient() if managed_server is not None and _is_loopback_host(server_name) else None
+        credential_store = (
+            WindowsCredentialStore() if cloud_client is not None and _windows_credentials_supported() else None
+        )
         demo = build_gradio_app(
             routed_client,
             routed_client.capabilities,
@@ -1377,12 +1867,16 @@ def launch_gradio(
             enable_api=enable_api,
             max_pages=max_pages,
             runtime_device_loader=routed_client.read_runtime_device,
+            cloud_client=cloud_client,
+            credential_store=credential_store,
         )
         _launch_gradio_app(
             demo,
             server_name=server_name,
             server_port=server_port,
             output_root=output_root,
+            open_browser=open_browser,
+            share=False if cloud_client is not None else None,
         )
     finally:
         if managed_server is not None:

@@ -92,6 +92,9 @@ def webui_cmd(
     api_server_preload_models: bool = typer.Option(
         False, "--api-server-preload-models", "--preload-models", help=t("Preload managed server models")
     ),
+    open_browser: bool = typer.Option(
+        False, "--open-browser", help=t("Open the Web UI in the default browser after startup")
+    ),
 ) -> None:
     """启动基于 MinerU V1 API 的 Gradio 文档解析界面。"""
     _require_gradio_dependencies()
@@ -120,6 +123,7 @@ def webui_cmd(
             api_server_concurrency=api_server_concurrency,
             api_server_disable_image_analysis=api_server_disable_image_analysis,
             api_server_preload_models=api_server_preload_models,
+            open_browser=open_browser,
         )
     except Exception as exc:
         exit_with_message("gradio_start_failed", str(exc))

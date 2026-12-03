@@ -19,7 +19,7 @@ from ..filetypes import IMAGE_EXTENSIONS, PAGE_RANGE_PARSE_EXTENSIONS
 from ..integrations.docvortex import read_source_properties, translate_document_errors
 from ..utils.async_utils import run_sync
 from ..utils.logger import configure_global_log_level
-from ..types import FILE_SUFFIXES, FileSuffix, MiddleJson, ModelJson, PageInfo, Tier
+from ..types import FILE_SUFFIXES, FileSuffix, MiddleJson, ModelJson, OcrProvider, PageInfo, Tier, validate_ocr_provider
 from .base import DocumentParser, ParseResult
 from .tier import effort_for_tier
 
@@ -36,10 +36,21 @@ class _PreparedInput:
     file_name: str
     file_bytes: bytes
     file_suffix: FileSuffix
+    source_suffix: str = ""
     source_context: HtmlSourceContext | None = None
     retained_page_indices: list[int] | None = None
     broken_page_indices: list[int] | None = None
     source_properties: DocumentProperties | None = None
+    source_page_count: int | None = None
+    selected_page_indices: list[int] | None = None
+
+
+@dataclass(slots=True)
+class _PdfRangeState:
+    """记录 PDF 重写阶段已读取的页数和选页，供显式 OCR 路径复用。"""
+
+    source_page_count: int | None = None
+    selected_page_indices: list[int] | None = None
 
 
 class MinerUParser(DocumentParser):
@@ -56,6 +67,8 @@ class MinerUParser(DocumentParser):
         parse_mode: _ParseMode = "auto",
         image_analysis: bool = True,
         vlm_config: VlmConfig | None = None,
+        ocr_provider: OcrProvider | None = None,
+        ocr_api_key: str | None = None,
     ) -> None:
         """保存当前解析器的 VLM 配置副本，避免其他应用或调用修改连接设置。"""
         self.tier: Tier = tier
@@ -63,6 +76,26 @@ class MinerUParser(DocumentParser):
         self.parse_mode: _ParseMode = parse_mode
         self.image_analysis: bool = image_analysis
         self.vlm_config = (vlm_config if vlm_config is not None else get_config().model.vlm).model_copy(deep=True)
+        self.ocr_provider = validate_ocr_provider(ocr_provider)
+        if self.ocr_provider is not None and parse_mode == "txt":
+            raise InvalidRequestError(
+                "invalid_request",
+                "An OCR provider cannot be combined with ocr_mode='txt'.",
+                "ocr_provider",
+            )
+        if self.ocr_provider is None and ocr_api_key is not None:
+            raise InvalidRequestError(
+                "invalid_request",
+                "ocr_api_key requires an OCR provider.",
+                "ocr_provider",
+            )
+        if ocr_api_key is not None and not ocr_api_key.strip():
+            raise InvalidRequestError(
+                "ocr_provider_not_configured",
+                "An OCR API key is required for this request.",
+                "ocr_provider",
+            )
+        self.ocr_api_key = ocr_api_key
 
     def parse(
         self,
@@ -79,6 +112,7 @@ class MinerUParser(DocumentParser):
 
         with translate_document_errors(native_input=True):
             prepared = self._prepare_input(path, page_range, source_context)
+            self._validate_ocr_prepared(prepared)
         with translate_document_errors(native_input=prepared.file_suffix != "pdf"):
             middle_json, _ = self._run_analysis(prepared)
         if prepared.file_suffix == "pdf":
@@ -104,6 +138,7 @@ class MinerUParser(DocumentParser):
 
         with translate_document_errors(native_input=True):
             prepared = await run_sync(self._prepare_input, path, page_range, source_context)
+            await run_sync(self._validate_ocr_prepared, prepared)
         with translate_document_errors(native_input=prepared.file_suffix != "pdf"):
             middle_json, _ = await self._arun_analysis(prepared)
         if prepared.file_suffix == "pdf":
@@ -126,6 +161,8 @@ class MinerUParser(DocumentParser):
             source_context=prepared.source_context,
             vlm_config=self.vlm_config,
             source_properties=prepared.source_properties,
+            ocr_provider=self.ocr_provider,
+            ocr_api_key=self.ocr_api_key,
         )
 
     async def _arun_analysis(self, prepared: _PreparedInput) -> tuple[MiddleJson, ModelJson]:
@@ -140,6 +177,8 @@ class MinerUParser(DocumentParser):
             source_context=prepared.source_context,
             vlm_config=self.vlm_config,
             source_properties=prepared.source_properties,
+            ocr_provider=self.ocr_provider,
+            ocr_api_key=self.ocr_api_key,
         )
 
     def _prepare_input(
@@ -210,26 +249,99 @@ class MinerUParser(DocumentParser):
             if source_suffix in IMAGE_EXTENSIONS
             else read_source_properties(file_bytes, cast(FileSuffix, suffix), resolved_source_context)
         )
-        file_bytes, retained_page_indices, broken_page_indices = self._maybe_adjust_pdf_bytes(
-            file_bytes,
-            suffix,
-            page_range,
-        )
+        pdf_range_state = _PdfRangeState() if self.ocr_provider is not None and source_suffix == "pdf" else None
+        if pdf_range_state is None:
+            file_bytes, retained_page_indices, broken_page_indices = self._maybe_adjust_pdf_bytes(
+                file_bytes,
+                suffix,
+                page_range,
+            )
+        else:
+            file_bytes, retained_page_indices, broken_page_indices = self._maybe_adjust_pdf_bytes(
+                file_bytes,
+                suffix,
+                page_range,
+                pdf_range_state=pdf_range_state,
+            )
         return _PreparedInput(
             file_name=file_name,
             file_bytes=file_bytes,
             file_suffix=cast(FileSuffix, suffix),
+            source_suffix=source_suffix,
             source_context=resolved_source_context,
             retained_page_indices=retained_page_indices,
             broken_page_indices=broken_page_indices,
             source_properties=source_properties,
+            source_page_count=pdf_range_state.source_page_count if pdf_range_state is not None else None,
+            selected_page_indices=pdf_range_state.selected_page_indices if pdf_range_state is not None else None,
         )
+
+    def _validate_ocr_prepared(self, prepared: _PreparedInput) -> None:
+        """在发起任何上传前确认源类型、选页映射和实际待上传页数一致。"""
+        if self.ocr_provider is None:
+            return
+        if prepared.source_suffix != "pdf":
+            raise InvalidRequestError(
+                "file_type_unsupported",
+                "OCR providers currently support PDF input only.",
+                "input",
+            )
+        if prepared.retained_page_indices == []:
+            raise InvalidRequestError(
+                "ocr_page_range_unsafe",
+                "The requested page range produced no pages; no pages were sent for OCR.",
+                "page_range",
+            )
+        if prepared.source_page_count is None or prepared.selected_page_indices is None:
+            raise InvalidRequestError(
+                "ocr_page_range_unsafe",
+                "Unable to verify the requested page selection; no pages were sent for OCR.",
+                "page_range",
+            )
+
+        selected_page_indices = prepared.selected_page_indices
+        retained_page_indices = prepared.retained_page_indices
+        if retained_page_indices is None:
+            if selected_page_indices != list(range(prepared.source_page_count)):
+                raise InvalidRequestError(
+                    "ocr_page_range_unsafe",
+                    "The requested page range could not be applied safely; no pages were sent for OCR.",
+                    "page_range",
+                )
+            expected_upload_page_count = prepared.source_page_count
+        else:
+            if retained_page_indices != selected_page_indices:
+                raise InvalidRequestError(
+                    "ocr_page_range_unsafe",
+                    "The rewritten PDF does not match the requested page selection; no pages were sent for OCR.",
+                    "page_range",
+                )
+            expected_upload_page_count = len(retained_page_indices)
+        if expected_upload_page_count <= 0:
+            raise InvalidRequestError(
+                "ocr_page_range_unsafe",
+                "The requested page range produced no pages; no pages were sent for OCR.",
+                "page_range",
+            )
+
+        from docvortex.document.pdf import PDFDocument
+
+        with PDFDocument(prepared.file_bytes) as document:
+            uploaded_page_count = document.page_count
+        if uploaded_page_count != expected_upload_page_count:
+            raise InvalidRequestError(
+                "ocr_page_range_unsafe",
+                "The prepared PDF page count does not match the requested page selection; no pages were sent for OCR.",
+                "page_range",
+            )
 
     def _maybe_adjust_pdf_bytes(
         self,
         file_bytes: bytes,
         suffix: str,
         page_range: str = "",
+        *,
+        pdf_range_state: _PdfRangeState | None = None,
     ) -> tuple[bytes, list[int] | None, list[int] | None]:
         """仅 PDF 走页范围重写；其他格式直接返回原字节。"""
         if suffix != "pdf":
@@ -252,6 +364,9 @@ class MinerUParser(DocumentParser):
                 raise InvalidRequestError("file_corrupted", str(exc), "input") from exc
             raise
         page_indices = parse_page_range(page_range, page_count)
+        if pdf_range_state is not None:
+            pdf_range_state.source_page_count = page_count
+            pdf_range_state.selected_page_indices = list(page_indices)
 
         if page_indices == list(range(page_count)):
             return file_bytes, None, None

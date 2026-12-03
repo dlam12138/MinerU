@@ -74,6 +74,7 @@ mineru-kit webui \
 | `--api-url` | 已有 V1 API base URL；不传则自动启动本地 server。 |
 | `--api-key` | Bearer API Key；省略时读取 `MINERU_API_KEY`。 |
 | `--server-name` / `--server-port` | Gradio UI 的监听地址和端口；省略端口时自动寻找空闲端口。 |
+| `--open-browser` | 启动后在浏览器打开 WebUI 的实际地址。 |
 | `--output-dir` | 本地 UI 产物根目录，默认 `./output`。 |
 | `--max-pages` | 单次 PDF 解析的最多页数，必须为正整数；省略则不限制。不限制非 PDF。 |
 | `--task-timeout` | 托管 worker 的单文件执行期限，单位秒，默认 `3600`，必须为正整数；外部 `--api-url` 模式由远端配置期限。 |
@@ -87,6 +88,8 @@ mineru-kit webui \
 Gradio 只保留 `--tier`，不接受旧名 `--api-server-tier`。Gradio 不接受 `--api-server-no-flash`、`--no-flash`、`--api-server-no-advanced`、`--no-advanced`；传入会报错。独立 API 与 WebUI 的单值托管配置统一表示能力上限，并包含自身和全部较低档位。
 
 指定外部 `--api-url` 时，Gradio 校验 `/v1/health` 和 `/v1/tiers` 后直接使用该服务。公开 tiers 只约束 PDF/图片；原生文档同样上传给远端，不因列表中缺少 flash 而启动本地补充服务或增加 PDF 档位。认证只用于所连接服务，连接或解析失败保持原错误。
+
+直接启动并监听回环地址时，PDF 的浏览器转换事件可以选择 DeepSeek 或 Qwen OCR。云端转换复用同一个上传和产物流程，通过本地 SDK 调用所选服务。Windows 本机页面可按服务显式保存或清除当前用户的系统凭据。转换优先使用浏览器当次输入，留空时读取所选服务的已保存密钥。浏览器仅显示保存状态，预览和下载使用已生成的结果。
 
 ## 执行超时与恢复
 

@@ -91,6 +91,13 @@ Tier = Literal[
     "advanced",
 ]
 
+OcrProvider = Literal["deepseek", "qwen"]
+
+OCR_PROVIDERS: tuple[OcrProvider, ...] = (
+    "deepseek",
+    "qwen",
+)
+
 TIERS: tuple[Tier, ...] = (
     "flash",
     "basic",
@@ -158,6 +165,16 @@ def validate_tier(tier: str | None) -> Tier:
     if normalized in TIERS:
         return normalized  # type: ignore[return-value]
     raise ValueError(f"Unsupported tier '{tier}'. Supported tiers: {', '.join(TIERS)}")
+
+
+def validate_ocr_provider(provider: str | None) -> OcrProvider | None:
+    """校验显式 OCR 提供方；None 表示沿用原有本地解析路径。"""
+    if provider is None:
+        return None
+    normalized = provider.strip().lower()
+    if normalized in OCR_PROVIDERS:
+        return normalized  # type: ignore[return-value]
+    raise ValueError(f"Unsupported OCR provider '{provider}'. Supported providers: {', '.join(OCR_PROVIDERS)}")
 
 
 def _validated_tier_set(available_tiers: Iterable[object] | str) -> set[Tier]:
@@ -324,6 +341,9 @@ __all__ = [
     "MiddleJson",
     "Tier",
     "TIERS",
+    "OcrProvider",
+    "OCR_PROVIDERS",
+    "validate_ocr_provider",
     "TIER_ORDER",
     "ServerTier",
     "SERVER_TIERS",

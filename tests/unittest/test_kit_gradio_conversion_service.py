@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import json
 import weakref
 from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
+
+import pytest
+from loguru import logger
 
 from mineru.kit.gradio.conversion import (
     ConversionCancelled,
@@ -19,7 +23,7 @@ from mineru.kit.gradio.conversion import (
 from mineru.kit.gradio.conversion_service import ConversionService
 from mineru.kit.gradio.status import STATUS_COMPLETED, STATUS_PROCESSING_ON_SERVER, ParseStatusUpdate
 from mineru.parser.base import ParseResult
-from tests.unittest.test_kit_gradio import _middle_json
+from tests.unittest.test_kit_gradio import _middle_json, _pdf_bytes
 
 
 class _ParseClient:
@@ -137,3 +141,174 @@ def test_service_returns_cancelled_outcome_and_releases_slot(tmp_path: Path) -> 
         assert not (tmp_path / "output").exists()
 
     asyncio.run(scenario())
+
+
+class _CloudParseClient:
+    """记录浏览器云方参数，并可注入不含凭据的受控失败。"""
+
+    def __init__(self, *, error: Exception | None = None) -> None:
+        """保存失败类型和每次请求的完整参数。"""
+        self.error = error
+        self.calls: list[tuple[Path, str, str, str, str, str]] = []
+
+    async def parse_file(
+        self,
+        path: Path,
+        *,
+        tier: str,
+        page_range: str,
+        ocr_mode: Literal["auto", "txt", "ocr"] = "auto",
+        status_callback: Callable[[str | ParseStatusUpdate], None] | None = None,
+        ocr_provider: str,
+        ocr_api_key: str,
+    ) -> ParseResult:
+        """返回一次性 PDF 结果；密钥只保留在测试记录中，不进入结果对象。"""
+        self.calls.append((path, tier, page_range, ocr_mode, ocr_provider, ocr_api_key))
+        if status_callback is not None:
+            status_callback(STATUS_PROCESSING_ON_SERVER)
+        if self.error is not None:
+            raise self.error
+        return ParseResult(middle_json=_middle_json(with_image=False))
+
+
+def test_service_routes_cloud_request_key_without_persisting_it(tmp_path: Path) -> None:
+    """云方选择只把请求级密钥传给单次解析调用，结果、快照和工件均不落盘。"""
+    source = tmp_path / "source.pdf"
+    source.write_bytes(_pdf_bytes())
+    secret = "browser-secret-value"
+    public_client = _ParseClient()
+    cloud_client = _CloudParseClient()
+    run = ConversionRun("cloud-success")
+
+    async def scenario() -> None:
+        """验证默认客户端未被调用，且成功产物不含浏览器密钥。"""
+        service = ConversionService(
+            public_client,
+            tier_choices=("flash",),
+            output_root=tmp_path / "output",
+            max_pages=None,
+            slot=asyncio.Semaphore(1),
+            cloud_client=cloud_client,
+        )
+        outcome = await service.execute(
+            run,
+            ConversionInput(str(source), 0, "", False, "session", "", "deepseek"),
+            public_base_url="https://example.test",
+            ocr_api_key=secret,
+            ocr_key_provider="deepseek",
+        )
+        assert isinstance(outcome, ConversionSuccess)
+        assert not public_client.calls
+        assert len(cloud_client.calls) == 1
+        parse_path, tier, page_range, ocr_mode, provider, request_key = cloud_client.calls[0]
+        assert parse_path.name == "source.pdf" and "sources" in parse_path.parts
+        assert (tier, page_range, ocr_mode, provider, request_key) == ("flash", "", "auto", "deepseek", secret)
+        assert secret not in run.snapshot
+        assert secret not in run.state.message
+        assert secret not in outcome.output.html
+        assert secret not in outcome.output.structured_json
+        assert secret not in json.dumps(run.artifacts)
+        for artifact in (tmp_path / "output").rglob("*"):
+            if artifact.is_file():
+                assert secret.encode() not in artifact.read_bytes()
+
+    asyncio.run(scenario())
+
+
+def test_service_redacts_cloud_failure_and_avoids_exception_logging(tmp_path: Path) -> None:
+    """云方异常只记录稳定类型，浏览器提示和日志均不包含请求密钥。"""
+    source = tmp_path / "source.pdf"
+    source.write_bytes(_pdf_bytes())
+    secret = "browser-failure-secret"
+    cloud_client = _CloudParseClient(error=RuntimeError(f"upstream rejected {secret}"))
+    run = ConversionRun("cloud-failure")
+    records: list[object] = []
+
+    async def scenario() -> ConversionFailure:
+        """执行受控失败并返回具名结果。"""
+        service = ConversionService(
+            _ParseClient(),
+            tier_choices=("flash",),
+            output_root=tmp_path / "output",
+            max_pages=None,
+            slot=asyncio.Semaphore(1),
+            cloud_client=cloud_client,
+        )
+        outcome = await service.execute(
+            run,
+            ConversionInput(str(source), 0, "", False, "session", "", "qwen"),
+            public_base_url="https://example.test",
+            ocr_api_key=secret,
+            ocr_key_provider="qwen",
+        )
+        assert isinstance(outcome, ConversionFailure)
+        return outcome
+
+    sink_id = logger.add(records.append, level="DEBUG")
+    try:
+        outcome = asyncio.run(scenario())
+    finally:
+        logger.remove(sink_id)
+    assert outcome.message == "upstream rejected [redacted]"
+    assert secret not in run.snapshot
+    assert "[redacted]" in run.snapshot
+    for record in records:
+        assert secret not in record.record["message"]
+        assert record.record["exception"] is None
+
+
+@pytest.mark.parametrize(
+    ("provider", "file_name", "request_key", "cloud_available", "message"),
+    [
+        ("deepseek", "source.pdf", "browser-key", False, "Cloud OCR is unavailable in this session."),
+        ("unknown", "source.pdf", "browser-key", True, "Unsupported OCR provider."),
+        ("deepseek", "source.csv", "browser-key", True, "Cloud OCR supports original PDF files only."),
+        ("deepseek", "source.pdf", "", True, "Enter an API Key for the selected OCR provider."),
+        ("qwen", "source.pdf", "   ", True, "Enter an API Key for the selected OCR provider."),
+        ("qwen", "source.pdf", None, True, "Enter an API Key for the selected OCR provider."),
+    ],
+)
+def test_service_rejects_invalid_cloud_requests_before_parse(
+    tmp_path: Path,
+    provider: str,
+    file_name: str,
+    request_key: str | None,
+    cloud_available: bool,
+    message: str,
+) -> None:
+    """不可用、未知、非 PDF 和空密钥都在获取执行槽或调用解析前失败。"""
+    source = tmp_path / file_name
+    source.write_bytes(_pdf_bytes() if source.suffix == ".pdf" else b"a,b\n1,2\n")
+    public_client = _ParseClient()
+    cloud_client = _CloudParseClient() if cloud_available else None
+    run = ConversionRun("cloud-invalid")
+
+    async def scenario() -> ConversionFailure:
+        """使用已被占用的执行槽，确认校验失败不等待解析资源。"""
+        service = ConversionService(
+            public_client,
+            tier_choices=("flash",),
+            output_root=tmp_path / "output",
+            max_pages=None,
+            slot=asyncio.Semaphore(0),
+            cloud_client=cloud_client,
+        )
+        outcome = await asyncio.wait_for(
+            service.execute(
+                run,
+                ConversionInput(str(source), 0, "", False, "session", "", provider),
+                public_base_url="https://example.test",
+                ocr_api_key=request_key,
+                ocr_key_provider=provider,
+            ),
+            timeout=1,
+        )
+        assert isinstance(outcome, ConversionFailure)
+        return outcome
+
+    outcome = asyncio.run(scenario())
+    assert outcome.message == message
+    assert run.state.message == f"Failed: {message}"
+    assert not public_client.calls
+    assert cloud_client is None or not cloud_client.calls
+    assert not (tmp_path / "output").exists()

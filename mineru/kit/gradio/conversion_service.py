@@ -8,7 +8,7 @@ from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import Literal, Protocol, cast
 
 from loguru import logger
 
@@ -23,7 +23,7 @@ from ...filetypes import (
     PDF_EXTENSIONS,
 )
 from ...parser.base import ParseResult
-from ...types import Tier
+from ...types import OCR_PROVIDERS, OcrProvider, Tier
 from .artifacts import RunArtifacts, render_html_preview
 from .conversion import (
     ConversionCancelled,
@@ -47,6 +47,7 @@ from .status import (
     STATUS_QUEUED_LOCALLY,
     ParseStatusUpdate,
 )
+from .windows_credentials import CredentialStore
 
 
 class ParseClient(Protocol):
@@ -65,13 +66,32 @@ class ParseClient(Protocol):
         ...
 
 
+class CloudOcrParseClient(Protocol):
+    """浏览器云端 OCR 的最小接口；密钥只作为单次调用参数传入。"""
+
+    async def parse_file(
+        self,
+        path: Path,
+        *,
+        tier: str,
+        page_range: str,
+        ocr_mode: Literal["auto", "txt", "ocr"] = "auto",
+        status_callback: Callable[[str | ParseStatusUpdate], None] | None = None,
+        ocr_provider: OcrProvider,
+        ocr_api_key: str,
+    ) -> ParseResult:
+        """使用请求级密钥解析原始 PDF，不读取进程环境。"""
+        ...
+
+
 @dataclass(frozen=True)
 class _ValidatedInput:
-    """保存已校验的源文件与实际档位，避免排队后重复判断输入。"""
+    """保存已校验的源文件、实际档位与请求级云方选择。"""
 
     source_path: Path
     suffix: str
     tier: Tier
+    ocr_provider: OcrProvider | None = None
 
 
 class ConversionService:
@@ -86,10 +106,14 @@ class ConversionService:
         max_pages: int | None,
         slot: asyncio.Semaphore,
         document_io: GradioDocumentIO | None = None,
+        cloud_client: CloudOcrParseClient | None = None,
+        credential_store: CredentialStore | None = None,
     ) -> None:
         """显式接收解析能力、产物目录、页数限制和共享执行槽。"""
         validate_max_pages(max_pages)
         self.client = client
+        self.cloud_client = cloud_client
+        self.credential_store = credential_store
         self.tier_choices = tuple(tier_choices)
         self.output_root = output_root
         self.max_pages = max_pages
@@ -103,10 +127,19 @@ class ConversionService:
         inputs: ConversionInput,
         *,
         public_base_url: str,
+        ocr_api_key: str | None = None,
+        ocr_key_provider: str | None = None,
+        allow_saved_key: bool = False,
     ) -> ConversionOutcome:
         """返回成功、失败或取消结果，并在所有退出路径回收后台任务句柄。"""
         try:
             validated = self._validate_input(inputs)
+            resolved_api_key = self._resolve_cloud_api_key(
+                validated.ocr_provider,
+                ocr_api_key,
+                ocr_key_provider=ocr_key_provider,
+                allow_saved_key=allow_saved_key,
+            )
         except ValueError as exc:
             return self._failure(run, str(exc))
         loop = asyncio.get_running_loop()
@@ -116,7 +149,16 @@ class ConversionService:
             at = time.monotonic()
             loop.call_soon_threadsafe(lambda: run.publish(message, at=at))
 
-        task = asyncio.create_task(self._convert(run, inputs, validated, emit, public_base_url=public_base_url))
+        task = asyncio.create_task(
+            self._convert(
+                run,
+                inputs,
+                validated,
+                emit,
+                public_base_url=public_base_url,
+                ocr_api_key=resolved_api_key,
+            )
+        )
         run.task = task
         try:
             output = await asyncio.shield(task)
@@ -130,14 +172,23 @@ class ConversionService:
                 await await_task_completion(task)
             return ConversionCancelled()
         except Exception as exc:
-            logger.exception("WebUI conversion failed run_id={}", run.run_id)
             message = f"{exc.code}: {exc}" if isinstance(exc, MineruError) else str(exc)
+            if _cloud_provider_requested(inputs.ocr_provider):
+                # 云端失败只记录稳定分类，避免异常栈或请求头进入日志；回执再做凭据脱敏。
+                logger.warning(
+                    "WebUI cloud OCR failed run_id={} error_type={}",
+                    run.run_id,
+                    exc.code if isinstance(exc, MineruError) else type(exc).__name__,
+                )
+                message = _redact_secret(message, resolved_api_key)
+            else:
+                logger.exception("WebUI conversion failed run_id={}", run.run_id)
             return self._failure(run, message)
         finally:
             run.task = None
 
     def _validate_input(self, inputs: ConversionInput) -> _ValidatedInput:
-        """在进入队列前校验文件和滑块位置，并应用原生格式的 Flash 限制。"""
+        """在进入队列前校验文件、滑块位置和云方可用性。"""
         if not inputs.file_path:
             raise ValueError("No input file")
         source_path = Path(inputs.file_path).resolve()
@@ -154,7 +205,56 @@ class ConversionService:
             if isinstance(position, bool) or position not in range(len(self.tier_choices)):
                 raise ValueError("Invalid tier slider position")
             selected_tier = self.tier_choices[int(position)]
-        return _ValidatedInput(source_path, suffix, selected_tier)
+        provider = self._validate_cloud_choice(inputs.ocr_provider, suffix)
+        return _ValidatedInput(source_path, suffix, selected_tier, provider)
+
+    def _validate_cloud_choice(self, raw_provider: str, suffix: str) -> OcrProvider | None:
+        """云方仅在托管回环中启用，且必须在产生任何上传前校验原始 PDF。"""
+        normalized = (raw_provider or "").strip().lower()
+        if normalized in {"", "mineru"}:
+            return None
+        if self.cloud_client is None:
+            raise ValueError("Cloud OCR is unavailable in this session.")
+        if normalized not in OCR_PROVIDERS:
+            raise ValueError("Unsupported OCR provider.")
+        if suffix not in PDF_EXTENSIONS:
+            raise ValueError("Cloud OCR supports original PDF files only.")
+        return cast(OcrProvider, normalized)
+
+    def _resolve_cloud_api_key(
+        self,
+        provider: OcrProvider | None,
+        request_api_key: str | None,
+        *,
+        ocr_key_provider: str | None,
+        allow_saved_key: bool,
+    ) -> str | None:
+        """非空临时密钥必须属于当前服务；只有本机私有请求才能读取保存值。"""
+        if provider is None:
+            return None
+        if request_api_key is not None and request_api_key.strip():
+            if (ocr_key_provider or "").strip().lower() != provider:
+                # 切换服务后的旧掩码值不得按新服务发送，留空才允许复用保存值。
+                raise ValueError("The OCR provider changed. Enter the API Key again.")
+            return request_api_key
+        if self.credential_store is None:
+            raise ValueError("Enter an API Key for the selected OCR provider.")
+        if not allow_saved_key:
+            raise ValueError("Saved API Keys are only available from the local WebUI.")
+        try:
+            saved_key = self.credential_store.load(provider)
+        except Exception as exc:
+            logger.warning(
+                "WebUI saved OCR key read failed provider={} error_type={}",
+                provider,
+                type(exc).__name__,
+            )
+            raise ValueError(
+                "Could not read the saved API Key. Enter it manually or save it again."
+            ) from None
+        if saved_key is not None and saved_key.strip():
+            return saved_key
+        raise ValueError("Enter an API Key for the selected OCR provider.")
 
     async def _convert(
         self,
@@ -164,16 +264,27 @@ class ConversionService:
         emit: Callable[[str | ParseStatusUpdate], None],
         *,
         public_base_url: str,
+        ocr_api_key: str | None,
     ) -> ConversionOutput:
         """PDF 和图片在解析排队前获取输入租期，重复解析复用上传阶段的 PDF。"""
         if validated.suffix not in PDF_EXTENSIONS | IMAGE_EXTENSIONS:
-            return await self._convert_ready(run, inputs, validated, emit, public_base_url=public_base_url)
+            return await self._convert_ready(
+                run, inputs, validated, emit, public_base_url=public_base_url, ocr_api_key=ocr_api_key
+            )
         prepared, lease = await self.sources.acquire(
             inputs.session_id or run.run_id, validated.source_path, source_id=inputs.source_id
         )
         retained = False
         try:
-            output = await self._convert_ready(run, inputs, validated, emit, public_base_url=public_base_url, prepared=prepared)
+            output = await self._convert_ready(
+                run,
+                inputs,
+                validated,
+                emit,
+                public_base_url=public_base_url,
+                prepared=prepared,
+                ocr_api_key=ocr_api_key,
+            )
             retained = not run.cancelled
             return output
         finally:
@@ -188,6 +299,7 @@ class ConversionService:
         *,
         public_base_url: str,
         prepared: PreparedSource | None = None,
+        ocr_api_key: str | None = None,
     ) -> ConversionOutput:
         """同步工作退出前始终持有执行槽，输出完成后只缓存素材路径。"""
         if self.slot.locked():
@@ -200,13 +312,29 @@ class ConversionService:
                 inputs.page_range,
                 max_pages=self.max_pages,
             )
-            result = await self.client.parse_file(
-                prepared.parse_path if prepared else validated.source_path,
-                tier=validated.tier,
-                page_range=page_text,
-                ocr_mode="ocr" if validated.suffix in PDF_EXTENSIONS and inputs.force_ocr else "auto",
-                status_callback=emit,
+            parse_path = prepared.parse_path if prepared else validated.source_path
+            ocr_mode: Literal["auto", "txt", "ocr"] = (
+                "ocr" if validated.suffix in PDF_EXTENSIONS and inputs.force_ocr else "auto"
             )
+            if validated.ocr_provider is None:
+                result = await self.client.parse_file(
+                    parse_path,
+                    tier=validated.tier,
+                    page_range=page_text,
+                    ocr_mode=ocr_mode,
+                    status_callback=emit,
+                )
+            else:
+                assert self.cloud_client is not None
+                result = await self.cloud_client.parse_file(
+                    parse_path,
+                    tier=validated.tier,
+                    page_range=page_text,
+                    ocr_mode=ocr_mode,
+                    status_callback=emit,
+                    ocr_provider=validated.ocr_provider,
+                    ocr_api_key=ocr_api_key or "",
+                )
             # 先消费本轮已发出的解析通知，保持阶段和解析耗时的顺序。
             await asyncio.sleep(0)
             run.publish(STATUS_PROCESSING_OUTPUT)
@@ -245,6 +373,21 @@ class ConversionService:
         return ConversionFailure(message)
 
 
+def _cloud_provider_requested(raw_provider: str | None) -> bool:
+    """只把显式云方提交视为云端失败，默认路径仍沿用原有日志行为。"""
+    return (raw_provider or "").strip().lower() not in {"", "mineru"}
+
+
+def _redact_secret(message: str, secret: str | None) -> str:
+    """从展示错误中移除请求密钥及其首尾空白变体。"""
+    if not secret:
+        return message
+    for value in (secret, secret.strip()):
+        if value:
+            message = message.replace(value, "[redacted]")
+    return message
+
+
 def _prepare_preview(suffix: str, artifacts: RunArtifacts) -> PreviewPlan:
     """仅描述结果预览数据，保留已有 Office、OFD、EPUB 和网页源预览。"""
     if suffix in OFFICE_EXTENSIONS | HTML_EXTENSIONS | MHTML_EXTENSIONS | {"ofd", "epub"}:
@@ -258,4 +401,4 @@ def _prepare_preview(suffix: str, artifacts: RunArtifacts) -> PreviewPlan:
     )
 
 
-__all__ = ["ConversionService", "ParseClient"]
+__all__ = ["CloudOcrParseClient", "ConversionService", "ParseClient"]

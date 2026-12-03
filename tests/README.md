@@ -14,6 +14,9 @@
 第二条命令需要安装 `.[test,torch]`。`torch` 标记用于真实依赖 Torch/Transformers 的测试；仅模拟设备策略的测试仍属于基础集合。
 `accelerator` 标记用于必须访问实际 MPS/XPU 等设备的测试，独立 CPU CI 不运行这些用例，本地可用 `-m accelerator` 验证。
 
+云端 OCR 接入回归见 `tests/unittest/test_ocr_providers.py`。测试使用合成 PDF 和模拟 HTTP，覆盖协议、选页、输出页号、失败和取消行为，可离线运行。
+本机 WebUI 的密钥管理和服务隔离见 `tests/unittest/test_gradio_saved_ocr_keys.py`。`tests/unittest/test_windows_credentials.py` 在默认运行中使用系统接口替身，设置 `MINERU_TEST_REAL_WINCRED=1` 可在 Windows 验证独立测试凭据的读写和清理。
+
 ## CI 分层与报告
 
 - 上游 `master/dev` 的 push、PR 和手动触发运行 `mineru-cli-test`，fork 的主测试保持跳过。

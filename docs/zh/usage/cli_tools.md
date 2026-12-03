@@ -68,6 +68,26 @@ mineru-kit parse ./documents -o ./output --format zip
 
 `mineru-kit parse` 不使用文档库数据库或缓存，支持本地解析和显式 V1 远程解析。tier、页范围和输出参数以 `mineru-kit parse --help` 为准。
 
+### 本地 PDF 的云端 OCR {#cloud-ocr}
+
+在进程环境中设置对应服务的 API Key，再通过 `--ocr-provider` 显式选择服务。
+
+```bash
+mineru-kit parse report.pdf --ocr-provider deepseek --pages '1-2' -o report-deepseek.md
+mineru-kit parse report.pdf --ocr-provider qwen --pages '1-2' -o report-qwen.md
+```
+
+| 服务 | 凭据 | 发送的数据 |
+|---|---|---|
+| `deepseek` | `DEEPSEEK_API_KEY` | 仅包含所选页的 PDF |
+| `qwen` | `DASHSCOPE_API_KEY` | 将所选页逐页渲染为图像并发送给 `qwen3.5-ocr` |
+
+Qwen 默认使用北京地域的 DashScope 地址。其他地域或使用业务空间专属域名时，设置 `DASHSCOPE_BASE_URL` 为相应的原生 API 根地址，路径以 `/api/v1` 结尾。[百炼接入地址](https://help.aliyun.com/zh/model-studio/base-url)
+
+请确认 PDF 可发送给所选服务。`--pages` 使用本页下方的 PDF 页码选择语法，默认选择全部页。此模式按页序导出识别文本。可用 `--format middle_json` 读取从 0 开始计数的原始页号。表格结构、公式还原和插图提取使用本地 MinerU 解析流程。
+
+`--ocr-provider` 可与 `--ocr-mode auto` 或 `ocr` 搭配。`--remote` 和 `--remote-url` 用于连接 V1 服务，与 OCR 服务选择互斥。[本地 Python SDK](sdk_api.md#cloud-ocr)也支持这两家服务。
+
 ### V1 API Server
 
 ```bash

@@ -15,12 +15,14 @@
 | `path` | 必填 | 本地 `str` 或 `Path` |
 | `tier` | `standard` | `flash/basic/standard/advanced`；不接受 `None` 或 `auto` |
 | `ocr_mode` | `auto` | `auto/txt/ocr` |
+| `ocr_provider` | `None` | 为本地 PDF 显式选择 `deepseek` 或 `qwen`，此时 `ocr_mode` 可取 `auto/ocr` |
+| `ocr_api_key` | `None` | 本机 WebUI 使用的显式 OCR 密钥。显式传入时 Qwen 使用百炼北京端点，省略时读取所选服务的环境变量 |
 | `image_analysis` | `True` | 图片分析开关 |
 | `page_range` | 空字符串 | PDF 页范围；空字符串表示全部 |
 | `source_context` | `None` | 内部调用方保留 HTML 来源上下文 |
 | `vlm_config` | `None` | 使用全局 VLM 配置；显式对象完整覆盖并复制 |
 
-`MinerUParser` 构造参数为 `tier/parse_mode/image_analysis/vlm_config`，其中 `parse_mode` 对应便捷函数的 `ocr_mode`。
+`MinerUParser` 构造参数为 `tier/parse_mode/image_analysis/vlm_config/ocr_provider/ocr_api_key`，其中 `parse_mode` 对应便捷函数的 `ocr_mode`。
 实例的 `parse()` / `parse_async()` 接收 `path/page_range/source_context`。
 
 ```python
@@ -45,6 +47,8 @@ Basic/Standard/Advanced 的 effort 分别为 medium/high/xhigh。
 `DocumentParser` 的默认异步实现在线程中调用同步方法，默认 batch 按输入顺序调用，异步 batch 使用 gather。
 `MinerUParser` 覆盖异步方法并调用实际异步分析门面，不能将所有引擎概括为线程池实现。
 `close()` 与上下文管理器属于 parser 生命周期；结果不依赖已关闭的源文档。
+
+显式提供 `ocr_provider` 时，SDK 将选择的 PDF 页交给对应的专用 OCR 服务，识别后保留原页序和原页码。Qwen 异步入口逐页渲染并发送请求，任务取消后停止发送后续页。连接配置见 [OCR 服务环境变量](../config.md#ocr-provider-environment)。
 
 SDK 不使用 Doclib 数据库或缓存。导入公开包不启动服务或加载推理模型；实际执行按需加载。
 远程 VLM 配置会把模型输入发往指定推理服务，它与使用 [MinerUApiParser](api-parser.md) 上传整份源文件的 Tasks 接口不同。

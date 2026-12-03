@@ -317,6 +317,16 @@ API Key 读取优先级：
 | `MINERU_BASE_URL` | SDK 或 CLI 的默认远端 URL，是否采用待定 |
 | `MINERU_TELEMETRY_DISABLED` | Doclib 服务启动前的遥测禁用开关，优先于持久化偏好 |
 
+### OCR 服务环境变量 {#ocr-provider-environment}
+
+`mineru-kit parse --ocr-provider` 与 Python `ocr_provider` 为当前调用启用对应的 OCR 服务。凭据在调用前从进程环境读取。
+
+| 变量 | 用途 |
+|---|---|
+| `DEEPSEEK_API_KEY` | [DeepSeek OCR](https://api-docs.deepseek.com/guides/ocr/) 的 API Key |
+| `DASHSCOPE_API_KEY` | [百炼 Qwen OCR](https://help.aliyun.com/zh/model-studio/qwen-vl-ocr) 对应地域和业务空间的 API Key |
+| `DASHSCOPE_BASE_URL` | Qwen 的 DashScope 原生 API 根地址，路径以 `/api/v1` 结尾，默认使用北京共享域名 `https://dashscope.aliyuncs.com/api/v1`。见 [百炼 Base URL](https://help.aliyun.com/zh/model-studio/base-url) |
+
 ## 7. CLI 参数与配置关系
 
 `mineru parse` 的显式参数只影响当前请求：

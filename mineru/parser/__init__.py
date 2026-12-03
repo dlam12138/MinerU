@@ -8,7 +8,7 @@ from docvortex.document.contracts import HtmlSourceContext
 
 from ..config import VlmConfig
 from ..utils.logger import configure_global_log_level
-from ..types import Tier
+from ..types import OcrProvider, Tier
 from .api_client import ApiJobStatus, ApiTaskStatus, MinerUApiParser
 from .base import MIDDLE_JSON_SCHEMA_VERSION, DocumentParser, ParseResult
 from .mineru_parser import MinerUParser
@@ -35,10 +35,19 @@ def parse(
     page_range: str = "",
     source_context: HtmlSourceContext | None = None,
     vlm_config: VlmConfig | None = None,
+    ocr_provider: OcrProvider | None = None,
+    ocr_api_key: str | None = None,
 ) -> ParseResult:
-    """同步解析文档；source_context 仅供保留 HTML 原始来源的内部调用方使用。"""
+    """同步解析文档；请求级 OCR 密钥仅供本地 SDK 的浏览器调用使用。"""
     configure_global_log_level()
-    parser = MinerUParser(tier=tier, parse_mode=ocr_mode, image_analysis=image_analysis, vlm_config=vlm_config)
+    parser = MinerUParser(
+        tier=tier,
+        parse_mode=ocr_mode,
+        image_analysis=image_analysis,
+        vlm_config=vlm_config,
+        ocr_provider=ocr_provider,
+        ocr_api_key=ocr_api_key,
+    )
     return parser.parse(path, page_range=page_range, source_context=source_context)
 
 
@@ -51,8 +60,17 @@ async def parse_async(
     page_range: str = "",
     source_context: HtmlSourceContext | None = None,
     vlm_config: VlmConfig | None = None,
+    ocr_provider: OcrProvider | None = None,
+    ocr_api_key: str | None = None,
 ) -> ParseResult:
-    """异步解析文档；source_context 仅供保留 HTML 原始来源的内部调用方使用。"""
+    """异步解析文档；请求级 OCR 密钥仅供本地 SDK 的浏览器调用使用。"""
     configure_global_log_level()
-    parser = MinerUParser(tier=tier, parse_mode=ocr_mode, image_analysis=image_analysis, vlm_config=vlm_config)
+    parser = MinerUParser(
+        tier=tier,
+        parse_mode=ocr_mode,
+        image_analysis=image_analysis,
+        vlm_config=vlm_config,
+        ocr_provider=ocr_provider,
+        ocr_api_key=ocr_api_key,
+    )
     return await parser.parse_async(path, page_range=page_range, source_context=source_context)

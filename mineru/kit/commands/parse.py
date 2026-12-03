@@ -14,7 +14,7 @@ from ...parser import parse as local_parse
 from ...parser.api_client import _V1APIError
 from ...parser.base import ParseResult
 from ...parser.page_range import normalize_page_range_input
-from ...types import Tier, validate_tier
+from ...types import OcrProvider, Tier, validate_ocr_provider, validate_tier
 from ...utils.i18n import t
 from ..batch_parse import BatchParseSummary, classify_parse_error, validate_parse_input
 from ..common import (
@@ -51,6 +51,11 @@ def parse_cmd(
     api_key: str | None = typer.Option(None, "--api-key", help=t("API key for remote parse service")),
     ocr_mode: str = typer.Option("auto", "--ocr-mode", help=t("OCR mode: auto, txt, ocr")),
     disable_image_analysis: bool = typer.Option(False, "--disable-image-analysis", help=t("Disable image analysis")),
+    ocr_provider: str | None = typer.Option(
+        None,
+        "--ocr-provider",
+        help=t("External OCR provider for local PDFs: deepseek, qwen"),
+    ),
 ) -> None:
     """Parse files or directories into markdown, middle JSON, or zip outputs."""
     try:
@@ -59,6 +64,12 @@ def parse_cmd(
             validate_tier(tier)
         if ocr_mode not in {"auto", "txt", "ocr"}:
             raise ValueError(t("Unsupported OCR mode: {mode}", mode=ocr_mode))
+        resolved_ocr_provider = validate_ocr_provider(ocr_provider)
+        if resolved_ocr_provider is not None:
+            if remote or remote_url:
+                raise ValueError(t("--ocr-provider cannot be combined with --remote or --remote-url."))
+            if ocr_mode == "txt":
+                raise ValueError(t("--ocr-provider cannot be combined with --ocr-mode txt."))
         if format not in OUTPUT_FILE_SUFFIXES:
             raise ValueError(t("Unsupported format: {format}", format=format))
         api_url = build_remote_api_url(remote, remote_url)
@@ -67,6 +78,7 @@ def parse_cmd(
     output_format = cast(Literal["markdown", "middle_json", "zip"], format)
     parse_tier = cast(Tier | None, tier)
     parse_ocr_mode = cast(Literal["auto", "txt", "ocr"], ocr_mode)
+    parse_ocr_provider = cast(OcrProvider | None, resolved_ocr_provider)
     if not inputs:
         exit_with_message("invalid_request", t("At least one input path is required."), "inputs")
     raw_paths = [Path(raw).expanduser() for raw in inputs]
@@ -90,6 +102,10 @@ def parse_cmd(
         )
         parse_one = partial(parser.parse, page_range=pages or "")
     else:
+        # 仅在显式选择 provider 时绑定该参数，保持既有本地 parse 调用签名不变。
+        parse_local = (
+            local_parse if parse_ocr_provider is None else partial(local_parse, ocr_provider=parse_ocr_provider)
+        )
 
         def parse_one(path: Path) -> ParseResult:
             """保持单文件显式 tier 校验，批量原生格式始终使用 Flash。"""
@@ -98,7 +114,7 @@ def parse_cmd(
                 if not is_batch and parse_tier is not None:
                     ensure_tier_supported_for_parse_extension(path_tier, path)
                 path_tier = "flash"
-            return local_parse(
+            return parse_local(
                 path,
                 tier=path_tier,
                 ocr_mode=parse_ocr_mode,
